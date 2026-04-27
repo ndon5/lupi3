@@ -16,7 +16,7 @@ use tokio::{
     sync::{Notify, RwLock, broadcast, mpsc},
 };
 
-use crate::config::{Config, SyncProtocol, sync_protocol};
+use crate::config::{Config, SyncProtocol, Telemetry, sync_protocol, telemetry_timestamp_ms};
 use crate::playback::{
     ARTNET_FPS, ActiveTrigger, DiskCommand, TransportMode, TransportRuntimeState, TriggerCommand,
     apply_transport_mode,
@@ -298,6 +298,7 @@ struct MidiCallbackState {
     mtc_tx: broadcast::Sender<SmpteTimecode>,
     transport: Arc<TransportRuntimeState>,
     trigger_tx: mpsc::UnboundedSender<TriggerCommand>,
+    telemetry: Arc<RwLock<Telemetry>>,
     parser: MtcQuarterFrameParser,
 }
 
@@ -357,6 +358,7 @@ pub fn spawn_mtc_listener_thread(
     mtc_tx: broadcast::Sender<SmpteTimecode>,
     transport: Arc<TransportRuntimeState>,
     trigger_tx: mpsc::UnboundedSender<TriggerCommand>,
+    telemetry: Arc<RwLock<Telemetry>>,
 ) -> std::io::Result<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("alsa-mtc-listener".to_string())
@@ -370,6 +372,7 @@ pub fn spawn_mtc_listener_thread(
                 mtc_tx,
                 transport,
                 trigger_tx,
+                telemetry,
             )
         })
 }
@@ -383,6 +386,7 @@ fn run_mtc_listener(
     mtc_tx: broadcast::Sender<SmpteTimecode>,
     transport: Arc<TransportRuntimeState>,
     trigger_tx: mpsc::UnboundedSender<TriggerCommand>,
+    telemetry: Arc<RwLock<Telemetry>>,
 ) {
     let mut last_status = String::new();
 
@@ -406,6 +410,7 @@ fn run_mtc_listener(
             mtc_tx.clone(),
             transport.clone(),
             trigger_tx.clone(),
+            telemetry.clone(),
         ) {
             Ok(connection) => {
                 let status = format!("connected to '{}'", connection.port_name);
@@ -453,6 +458,7 @@ fn connect_to_matching_port(
     mtc_tx: broadcast::Sender<SmpteTimecode>,
     transport: Arc<TransportRuntimeState>,
     trigger_tx: mpsc::UnboundedSender<TriggerCommand>,
+    telemetry: Arc<RwLock<Telemetry>>,
 ) -> Result<MtcInputConnection, String> {
     let mut midi_in = MidiInput::new("ArtNet MTC Client").map_err(|error| error.to_string())?;
     midi_in.ignore(Ignore::None);
@@ -476,6 +482,7 @@ fn connect_to_matching_port(
                 mtc_tx,
                 transport,
                 trigger_tx,
+                telemetry,
                 parser: MtcQuarterFrameParser::default(),
             },
         )
@@ -613,6 +620,10 @@ fn handle_midi_message(_timestamp: u64, message: &[u8], state: &mut MidiCallback
             state.transport.set_current_timecode(frame);
             let _ = state.display_tx.try_send(DisplayState::MtcFrame(frame));
             let _ = state.mtc_tx.send(frame);
+            record_midi_activity(
+                &state.telemetry,
+                format!("MTC frame {}", frame.timecode_string()),
+            );
 
             if let Ok(payload) = serde_json::to_string(&TimecodePayload::from(frame)) {
                 let _ = state.web_tx.send(payload);
@@ -628,7 +639,12 @@ fn handle_midi_message(_timestamp: u64, message: &[u8], state: &mut MidiCallback
     if status & 0xf0 == 0x80 {
         let note = message[1] & 0x7f;
         let channel = (status & 0x0f) + 1;
-        eprintln!("midi note off: note={note} ch={channel}");
+        let note_name = midi_note_name(note);
+        eprintln!("midi note off: note={note} ({note_name}) ch={channel}");
+        record_midi_activity(
+            &state.telemetry,
+            format!("Note Off {note_name} ch {channel}"),
+        );
         if let Err(error) = state
             .trigger_tx
             .send(TriggerCommand::NoteOff { note, channel })
@@ -643,7 +659,12 @@ fn handle_midi_message(_timestamp: u64, message: &[u8], state: &mut MidiCallback
         let velocity = message[2] & 0x7f;
         let channel = (status & 0x0f) + 1;
         if velocity == 0 {
-            eprintln!("midi note off: note={note} ch={channel}");
+            let note_name = midi_note_name(note);
+            eprintln!("midi note off: note={note} ({note_name}) ch={channel}");
+            record_midi_activity(
+                &state.telemetry,
+                format!("Note Off {note_name} ch {channel}"),
+            );
             if let Err(error) = state
                 .trigger_tx
                 .send(TriggerCommand::NoteOff { note, channel })
@@ -652,7 +673,12 @@ fn handle_midi_message(_timestamp: u64, message: &[u8], state: &mut MidiCallback
             }
             return;
         }
-        eprintln!("midi note on: note={note} ch={channel} vel={velocity}");
+        let note_name = midi_note_name(note);
+        eprintln!("midi note on: note={note} ({note_name}) ch={channel} vel={velocity}");
+        record_midi_activity(
+            &state.telemetry,
+            format!("Note On {note_name} ch {channel} vel {velocity}"),
+        );
         if let Err(error) = state
             .trigger_tx
             .send(TriggerCommand::NoteOn { note, channel })
@@ -660,6 +686,23 @@ fn handle_midi_message(_timestamp: u64, message: &[u8], state: &mut MidiCallback
             eprintln!("midi: trigger channel send failed: {error}");
         }
     }
+}
+
+fn record_midi_activity(telemetry: &RwLock<Telemetry>, message: String) {
+    let Ok(mut telemetry) = telemetry.try_write() else {
+        return;
+    };
+
+    telemetry.midi_activity.message = message;
+    telemetry.midi_activity.last_seen_ms = telemetry_timestamp_ms();
+}
+
+fn midi_note_name(note: u8) -> String {
+    const NAMES: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    let octave = i16::from(note) / 12 - 2;
+    format!("{}{}", NAMES[usize::from(note % 12)], octave)
 }
 
 pub async fn run_mtc_watchdog(

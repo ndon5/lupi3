@@ -24,7 +24,8 @@ use tokio::{
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::config::{
-    Config, SyncProtocol, TestConfig, save_config, validate_config, validate_test_config,
+    Config, SyncProtocol, Telemetry, TestConfig, normalize_config, save_config,
+    telemetry_timestamp_ms, validate_config, validate_test_config,
 };
 use crate::midi::{LinkCommand, LinkRuntimeState, list_alsa_input_ports};
 use crate::playback::{
@@ -45,6 +46,7 @@ pub struct AppState {
     pub test_config: Arc<RwLock<TestConfig>>,
     pub midi_port_notify: Arc<Notify>,
     pub config_watch_tx: watch::Sender<Config>,
+    pub telemetry: Arc<RwLock<Telemetry>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -303,8 +305,10 @@ async fn get_config_handler(State(state): State<AppState>) -> Json<Config> {
 
 async fn set_config_handler(
     State(state): State<AppState>,
-    Json(config): Json<Config>,
+    Json(mut config): Json<Config>,
 ) -> Result<Json<Config>, (StatusCode, Json<ApiError>)> {
+    normalize_config(&mut config);
+
     validate_config(&config).map_err(|error| {
         (
             StatusCode::BAD_REQUEST,
@@ -331,6 +335,28 @@ async fn set_config_handler(
     state.midi_port_notify.notify_one();
 
     Ok(Json(config))
+}
+
+pub async fn run_telemetry_broadcaster(
+    telemetry: Arc<RwLock<Telemetry>>,
+    web_tx: broadcast::Sender<String>,
+) {
+    let mut interval = tokio::time::interval(Duration::from_millis(100));
+
+    loop {
+        interval.tick().await;
+        let snapshot = {
+            let mut telemetry = telemetry.write().await;
+            let now = telemetry_timestamp_ms();
+            telemetry
+                .active_artnet_sources
+                .retain(|source| now.saturating_sub(source.last_seen_ms) <= 5_000);
+            telemetry.clone()
+        };
+        if let Ok(message) = serde_json::to_string(&snapshot) {
+            let _ = web_tx.send(message);
+        }
+    }
 }
 
 async fn list_midi_ports_handler() -> Json<Vec<String>> {

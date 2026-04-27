@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     error::Error,
     net::{IpAddr, SocketAddr},
@@ -19,7 +19,10 @@ use tokio::{
     sync::{RwLock, broadcast, mpsc, watch},
 };
 
-use crate::config::{Config, STOP_NOTE, SyncProtocol, TestConfig};
+use crate::config::{
+    ArtNetSourceTelemetry, Config, STOP_NOTE, SyncProtocol, Telemetry, TestConfig,
+    telemetry_timestamp_ms,
+};
 use crate::midi::{LinkRuntimeState, SmpteTimecode, SmpteTimecodeParts};
 
 pub const ARTNET_FPS: f64 = 44.0;
@@ -113,7 +116,14 @@ pub struct TransportPayload {
 
 #[derive(Debug, Serialize)]
 pub struct RecordedFilesPayload {
-    pub files: Vec<String>,
+    pub files: Vec<RecordedFileInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecordedFileInfo {
+    pub filename: String,
+    pub frame_count: Option<usize>,
+    pub captured_universes: Vec<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +187,12 @@ struct RecordingFinishedPayload {
     filename: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct RecordingMetadata {
+    frame_count: usize,
+    captured_universes: Vec<u16>,
+}
+
 impl From<TransportMode> for TransportPayload {
     fn from(mode: TransportMode) -> Self {
         Self {
@@ -221,6 +237,7 @@ pub async fn run_artnet_udp_listener(
     transport: Arc<TransportRuntimeState>,
     disk_tx: mpsc::UnboundedSender<DiskCommand>,
     config_rx: watch::Receiver<Config>,
+    telemetry: Arc<RwLock<Telemetry>>,
 ) {
     loop {
         match UdpSocket::bind("0.0.0.0:6454").await {
@@ -231,6 +248,7 @@ pub async fn run_artnet_udp_listener(
                     transport.clone(),
                     disk_tx.clone(),
                     config_rx.clone(),
+                    telemetry.clone(),
                 )
                 .await;
             }
@@ -247,6 +265,7 @@ async fn receive_artnet_packets(
     transport: Arc<TransportRuntimeState>,
     disk_tx: mpsc::UnboundedSender<DiskCommand>,
     mut config_rx: watch::Receiver<Config>,
+    telemetry: Arc<RwLock<Telemetry>>,
 ) {
     let mut buffer = [0_u8; 1024];
     let mut last_drop_log = Instant::now() - Duration::from_secs(1);
@@ -265,12 +284,20 @@ async fn receive_artnet_packets(
             continue;
         };
 
-        if transport.mode() != TransportMode::Recording {
-            continue;
-        }
-
         if config_rx.has_changed().unwrap_or(false) {
             current_config = config_rx.borrow_and_update().clone();
+        }
+
+        update_artnet_telemetry(
+            &telemetry,
+            &current_config,
+            remote_addr.ip(),
+            packet.universe,
+            &packet.data,
+        );
+
+        if transport.mode() != TransportMode::Recording {
+            continue;
         }
 
         if !input_filter_allows(&current_config, packet.universe, remote_addr.ip()) {
@@ -339,6 +366,8 @@ pub async fn run_disk_writer(
 ) {
     let mut active_file: Option<BufWriter<File>> = None;
     let mut active_path: Option<PathBuf> = None;
+    let mut captured_universes = BTreeSet::new();
+    let mut captured_frames = BTreeSet::new();
 
     while let Some(command) = disk_rx.recv().await {
         match command {
@@ -346,6 +375,10 @@ pub async fn run_disk_writer(
                 if let Some(mut file) = active_file.take() {
                     if let Err(error) = file.flush().await {
                         eprintln!("failed to flush previous recording: {error}");
+                    } else if let Some(path) = active_path.take() {
+                        write_recording_metadata(&path, captured_frames.len(), &captured_universes)
+                            .await;
+                        broadcast_recording_finished(&web_tx, &path);
                     }
                 }
 
@@ -354,6 +387,8 @@ pub async fn run_disk_writer(
                         println!("recording Art-Net take to {}", path.display());
                         active_path = Some(path);
                         active_file = Some(file);
+                        captured_universes.clear();
+                        captured_frames.clear();
                     }
                     Err(error) => {
                         active_path = None;
@@ -368,6 +403,8 @@ pub async fn run_disk_writer(
                         eprintln!("failed to flush recording: {error}");
                     } else if let Some(path) = active_path.take() {
                         println!("closed Art-Net take {}", path.display());
+                        write_recording_metadata(&path, captured_frames.len(), &captured_universes)
+                            .await;
                         broadcast_recording_finished(&web_tx, &path);
                     }
                 }
@@ -376,6 +413,9 @@ pub async fn run_disk_writer(
                 let Some(file) = active_file.as_mut() else {
                     continue;
                 };
+
+                captured_universes.insert(frame.universe);
+                captured_frames.insert(frame.mtc_frame);
 
                 if let Err(error) = write_recorded_frame(file, &frame).await {
                     eprintln!("failed to write Art-Net frame: {error}");
@@ -389,6 +429,8 @@ pub async fn run_disk_writer(
                         eprintln!("failed to flush recording during shutdown: {error}");
                     } else if let Some(path) = active_path.take() {
                         println!("closed Art-Net take {} during shutdown", path.display());
+                        write_recording_metadata(&path, captured_frames.len(), &captured_universes)
+                            .await;
                         broadcast_recording_finished(&web_tx, &path);
                     }
                 }
@@ -401,6 +443,9 @@ pub async fn run_disk_writer(
 
     if let Some(mut file) = active_file {
         let _ = file.flush().await;
+        if let Some(path) = active_path {
+            write_recording_metadata(&path, captured_frames.len(), &captured_universes).await;
+        }
     }
 }
 
@@ -484,7 +529,7 @@ fn civil_from_days(days_since_epoch: i64) -> (i32, u32, u32) {
     (year as i32, m as u32, d as u32)
 }
 
-pub async fn list_recorded_files() -> Vec<String> {
+pub async fn list_recorded_files() -> Vec<RecordedFileInfo> {
     let records_dir = records_dir_path();
     let mut files = Vec::new();
     let Ok(mut entries) = fs::read_dir(records_dir).await else {
@@ -505,11 +550,18 @@ pub async fn list_recorded_files() -> Vec<String> {
         };
 
         if file_name.ends_with(".art") {
-            files.push(file_name);
+            let metadata = read_recording_metadata(&entry.path()).await;
+            files.push(RecordedFileInfo {
+                filename: file_name,
+                frame_count: metadata.as_ref().map(|metadata| metadata.frame_count),
+                captured_universes: metadata
+                    .map(|metadata| metadata.captured_universes)
+                    .unwrap_or_default(),
+            });
         }
     }
 
-    files.sort_by(|left, right| right.cmp(left));
+    files.sort_by(|left, right| right.filename.cmp(&left.filename));
     files
 }
 
@@ -543,12 +595,19 @@ pub async fn rename_recording_file(
     let records_dir = records_dir_path();
     let from_path = records_dir.join(from);
     let to_path = records_dir.join(to);
+    let from_metadata_path = recording_metadata_path(&from_path);
+    let to_metadata_path = recording_metadata_path(&to_path);
 
     if to_path.is_file() {
         return Err("target filename already exists".into());
     }
 
     fs::rename(from_path, to_path).await?;
+    if from_metadata_path.is_file() {
+        if let Err(error) = fs::rename(from_metadata_path, to_metadata_path).await {
+            eprintln!("failed to rename recording metadata sidecar: {error}");
+        }
+    }
     Ok(())
 }
 
@@ -731,6 +790,7 @@ pub async fn run_playback_sender(
     mut config_rx: watch::Receiver<Config>,
     link_state: Arc<LinkRuntimeState>,
     mut mtc_rx: broadcast::Receiver<SmpteTimecode>,
+    telemetry: Arc<RwLock<Telemetry>>,
 ) {
     let broadcast_addr: SocketAddr = SocketAddr::from(([255, 255, 255, 255], 6454));
     let mut playback_cursor = PlaybackCursor::default();
@@ -786,6 +846,7 @@ pub async fn run_playback_sender(
                     &socket,
                     &active_trigger,
                     &current_config,
+                    &telemetry,
                     broadcast_addr,
                     target_frame.frame,
                 )
@@ -812,6 +873,7 @@ pub async fn run_playback_sender(
                     &socket,
                     &active_trigger,
                     &current_config,
+                    &telemetry,
                     broadcast_addr,
                     target_frame.frame,
                 )
@@ -875,6 +937,7 @@ async fn send_recorded_frame(
     socket: &UdpSocket,
     active_trigger: &RwLock<Option<ActiveTrigger>>,
     config: &Config,
+    telemetry: &RwLock<Telemetry>,
     broadcast_addr: SocketAddr,
     frame: u32,
 ) {
@@ -890,7 +953,12 @@ async fn send_recorded_frame(
     };
 
     for packet in packets {
-        let target_addr = playback_target_addr(config, packet.universe).unwrap_or(broadcast_addr);
+        update_monitor_window(telemetry, config, packet.universe, &packet.data);
+
+        let Some(target_addr) = playback_target_addr(config, packet.universe, broadcast_addr)
+        else {
+            continue;
+        };
         let artdmx = build_artdmx_packet(packet.universe, &packet.data);
         if let Err(error) = socket.send_to(&artdmx, target_addr).await {
             eprintln!(
@@ -917,12 +985,128 @@ fn build_artdmx_packet(universe: u16, data: &[u8]) -> Vec<u8> {
     packet
 }
 
-fn playback_target_addr(config: &Config, universe: u16) -> Option<SocketAddr> {
-    config
-        .output_unicast
-        .get(&universe)
-        .and_then(|ip| ip.parse::<IpAddr>().ok())
+fn playback_target_addr(
+    config: &Config,
+    universe: u16,
+    broadcast_addr: SocketAddr,
+) -> Option<SocketAddr> {
+    let Some(route) = config.output_unicast.get(&universe) else {
+        return Some(broadcast_addr);
+    };
+    if route.is_muted {
+        return None;
+    }
+
+    route
+        .target_ip
+        .parse::<IpAddr>()
+        .ok()
         .map(|ip| SocketAddr::new(ip, 6454))
+        .or(Some(broadcast_addr))
+}
+
+async fn write_recording_metadata(
+    recording_path: &Path,
+    frame_count: usize,
+    captured_universes: &BTreeSet<u16>,
+) {
+    let metadata = RecordingMetadata {
+        frame_count,
+        captured_universes: captured_universes.iter().copied().collect(),
+    };
+    let metadata_path = recording_metadata_path(recording_path);
+
+    match serde_json::to_vec_pretty(&metadata) {
+        Ok(bytes) => {
+            if let Err(error) = fs::write(metadata_path, bytes).await {
+                eprintln!("failed to write recording metadata: {error}");
+            }
+        }
+        Err(error) => {
+            eprintln!("failed to serialize recording metadata: {error}");
+        }
+    }
+}
+
+async fn read_recording_metadata(recording_path: &Path) -> Option<RecordingMetadata> {
+    let bytes = fs::read(recording_metadata_path(recording_path))
+        .await
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn recording_metadata_path(recording_path: &Path) -> PathBuf {
+    let Some(file_name) = recording_path.file_name().and_then(|name| name.to_str()) else {
+        return recording_path.with_extension("meta.json");
+    };
+
+    recording_path.with_file_name(format!("{file_name}.meta.json"))
+}
+
+fn update_artnet_telemetry(
+    telemetry: &RwLock<Telemetry>,
+    config: &Config,
+    source_ip: IpAddr,
+    universe: u16,
+    data: &[u8],
+) {
+    let Ok(mut telemetry) = telemetry.try_write() else {
+        return;
+    };
+
+    let now = telemetry_timestamp_ms();
+    let source_ip = source_ip.to_string();
+    if let Some(source) = telemetry
+        .active_artnet_sources
+        .iter_mut()
+        .find(|source| source.source_ip == source_ip && source.universe == universe)
+    {
+        source.last_seen_ms = now;
+    } else {
+        telemetry.active_artnet_sources.push(ArtNetSourceTelemetry {
+            source_ip,
+            universe,
+            last_seen_ms: now,
+        });
+    }
+
+    telemetry
+        .active_artnet_sources
+        .retain(|source| now.saturating_sub(source.last_seen_ms) <= 5_000);
+    update_monitor_window_locked(&mut telemetry, config, universe, data);
+}
+
+fn update_monitor_window(
+    telemetry: &RwLock<Telemetry>,
+    config: &Config,
+    universe: u16,
+    data: &[u8],
+) {
+    let Ok(mut telemetry) = telemetry.try_write() else {
+        return;
+    };
+
+    update_monitor_window_locked(&mut telemetry, config, universe, data);
+}
+
+fn update_monitor_window_locked(
+    telemetry: &mut Telemetry,
+    config: &Config,
+    universe: u16,
+    data: &[u8],
+) {
+    if config.monitor_universe != universe {
+        return;
+    }
+
+    let start = usize::from(config.monitor_start_channel.saturating_sub(1));
+    let mut window = [0_u8; 30];
+    if start < data.len() {
+        let end = (start + window.len()).min(data.len());
+        window[..end - start].copy_from_slice(&data[start..end]);
+    }
+
+    telemetry.artnet_monitor_data = window;
 }
 
 impl PlaybackCursor {

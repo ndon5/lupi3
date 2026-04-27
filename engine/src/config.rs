@@ -4,6 +4,7 @@ use std::{
     error::Error,
     net::IpAddr,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -34,7 +35,7 @@ pub struct Config {
     #[serde(default)]
     pub input_filters: HashMap<u16, InputFilter>,
     #[serde(default)]
-    pub output_unicast: HashMap<u16, String>,
+    pub output_unicast: HashMap<u16, OutputRoute>,
     #[serde(default)]
     pub trigger_map: HashMap<u8, String>,
     #[serde(
@@ -47,12 +48,62 @@ pub struct Config {
     pub midi_channel: Option<u8>,
     #[serde(default)]
     pub record_trigger_note: Option<u8>,
+    #[serde(default)]
+    pub monitor_universe: u16,
+    #[serde(default = "default_monitor_start_channel")]
+    pub monitor_start_channel: u16,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct InputFilter {
     #[serde(default)]
     pub source_ip: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+enum OutputRouteWire {
+    Legacy(String),
+    Current(OutputRouteFields),
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct OutputRouteFields {
+    target_ip: String,
+    #[serde(default)]
+    is_muted: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(from = "OutputRouteWire")]
+pub struct OutputRoute {
+    pub target_ip: String,
+    #[serde(default)]
+    pub is_muted: bool,
+}
+
+impl From<OutputRouteWire> for OutputRoute {
+    fn from(value: OutputRouteWire) -> Self {
+        match value {
+            OutputRouteWire::Legacy(target_ip) => Self {
+                target_ip,
+                is_muted: false,
+            },
+            OutputRouteWire::Current(route) => Self {
+                target_ip: route.target_ip,
+                is_muted: route.is_muted,
+            },
+        }
+    }
+}
+
+impl Default for OutputRoute {
+    fn default() -> Self {
+        Self {
+            target_ip: "255.255.255.255".to_string(),
+            is_muted: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -100,11 +151,80 @@ fn default_test_frequency_hz() -> f32 {
     1.0
 }
 
+fn default_monitor_start_channel() -> u16 {
+    1
+}
+
 fn deserialize_midi_input_port<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Telemetry {
+    #[serde(rename = "type")]
+    pub message_type: &'static str,
+    pub active_artnet_sources: Vec<ArtNetSourceTelemetry>,
+    pub artnet_monitor_data: [u8; 30],
+    pub midi_activity: MidiActivityTelemetry,
+}
+
+impl Default for Telemetry {
+    fn default() -> Self {
+        Self {
+            message_type: "telemetry",
+            active_artnet_sources: Vec::new(),
+            artnet_monitor_data: [0; 30],
+            midi_activity: MidiActivityTelemetry::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtNetSourceTelemetry {
+    pub source_ip: String,
+    pub universe: u16,
+    pub last_seen_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MidiActivityTelemetry {
+    pub message: String,
+    pub last_seen_ms: u64,
+}
+
+impl Default for MidiActivityTelemetry {
+    fn default() -> Self {
+        Self {
+            message: "No MIDI activity".to_string(),
+            last_seen_ms: 0,
+        }
+    }
+}
+
+pub fn telemetry_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+pub fn normalize_config(config: &mut Config) {
+    for (universe, filter) in &config.input_filters {
+        config
+            .output_unicast
+            .entry(*universe)
+            .or_insert_with(|| OutputRoute {
+                target_ip: filter
+                    .source_ip
+                    .clone()
+                    .unwrap_or_else(|| "255.255.255.255".to_string()),
+                is_muted: false,
+            });
+    }
 }
 
 fn app_root_path() -> PathBuf {
@@ -171,8 +291,12 @@ pub fn validate_config(config: &Config) -> Result<(), Box<dyn Error + Send + Syn
         }
     }
 
-    for target_ip in config.output_unicast.values() {
-        target_ip.parse::<IpAddr>()?;
+    for route in config.output_unicast.values() {
+        route.target_ip.parse::<IpAddr>()?;
+    }
+
+    if !(1..=512).contains(&config.monitor_start_channel) {
+        return Err("monitor_start_channel must be 1-512".into());
     }
 
     Ok(())
