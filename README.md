@@ -220,6 +220,36 @@ sudo nmcli connection modify "Wired connection 1" \
 sudo nmcli connection up "Wired connection 1"
 ```
 
+Static Ethernet can run at the same time as DHCP Wi-Fi. NetworkManager treats `eth0` and `wlan0` as separate connections, so a common show setup is:
+
+- `eth0`: static lighting address, for example `2.0.0.99/8`
+- `wlan0`: DHCP from the venue/router for SSH, internet, and web UI access
+
+For that setup, keep the Ethernet gateway and DNS empty so the Pi does not try to send internet traffic over the lighting network:
+
+```sh
+sudo nmcli connection modify "Wired connection 1" \
+  ipv4.method manual \
+  ipv4.addresses 2.0.0.99/8 \
+  ipv4.gateway "" \
+  ipv4.dns ""
+```
+
+Leave Wi-Fi on DHCP:
+
+```sh
+nmcli connection show
+sudo nmcli connection modify "<wifi connection name>" ipv4.method auto
+sudo nmcli radio wifi on
+```
+
+Confirm both interfaces:
+
+```sh
+ip -br addr
+ip route
+```
+
 Return Ethernet to DHCP:
 
 ```sh
