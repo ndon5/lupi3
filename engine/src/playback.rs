@@ -27,6 +27,7 @@ pub const ARTNET_FPS: f64 = 44.0;
 #[derive(Debug, Clone, Copy)]
 pub enum TriggerCommand {
     NoteOn { note: u8, channel: u8 },
+    NoteOff { note: u8, channel: u8 },
 }
 
 #[derive(Debug)]
@@ -127,14 +128,28 @@ pub struct LoadedRecording {
     pub filename: String,
     frames: BTreeMap<u32, Vec<RecordedFrame>>,
     packet_count: usize,
+    native_fps: f64,
 }
 
 #[derive(Debug, Clone)]
 pub struct ActiveTrigger {
+    pub generation: u64,
     pub recording: LoadedRecording,
     pub triggered_note: Option<u8>,
     pub mtc_offset_zero: u32,
     pub beat_offset_zero: f64,
+    pub free_run_started_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PlaybackFrame {
+    generation: u64,
+    frame: u32,
+}
+
+#[derive(Debug, Default)]
+struct PlaybackCursor {
+    last_sent: Option<PlaybackFrame>,
 }
 
 #[derive(Debug, Serialize)]
@@ -580,6 +595,7 @@ fn parse_recording_bytes(
         filename,
         frames,
         packet_count,
+        native_fps: ARTNET_FPS,
     })
 }
 
@@ -618,7 +634,14 @@ pub async fn run_trigger_handler(
     mut trigger_rx: mpsc::UnboundedReceiver<TriggerCommand>,
 ) {
     while let Some(cmd) = trigger_rx.recv().await {
-        let TriggerCommand::NoteOn { note, channel } = cmd;
+        let TriggerCommand::NoteOn { note, channel } = cmd else {
+            let TriggerCommand::NoteOff { note, channel } = cmd else {
+                continue;
+            };
+            eprintln!("trigger: NOTE OFF stop note={note} ch={channel}");
+            handle_stop_trigger(&transport, &disk_tx, &web_tx);
+            continue;
+        };
 
         let (filter_channel, record_note, filename) = {
             let cfg = config.read().await;
@@ -668,10 +691,12 @@ pub async fn run_trigger_handler(
                 let mtc_offset_zero = transport.current_mtc_frame().min(u64::from(u32::MAX)) as u32;
                 let beat_offset_zero = link_state.snapshot().beat;
                 let trigger = ActiveTrigger {
+                    generation: next_trigger_generation(),
                     recording,
                     triggered_note: Some(note),
                     mtc_offset_zero,
                     beat_offset_zero,
+                    free_run_started_at: Instant::now(),
                 };
                 let payload = loaded_file_payload(Some(&trigger));
                 {
@@ -695,7 +720,7 @@ fn handle_stop_trigger(
     disk_tx: &mpsc::UnboundedSender<DiskCommand>,
     web_tx: &broadcast::Sender<String>,
 ) {
-    if transport.mode() == TransportMode::Playing {
+    if transport.mode() != TransportMode::Stopped {
         apply_transport_mode(transport, disk_tx, web_tx, TransportMode::Stopped);
     }
 }
@@ -708,7 +733,7 @@ pub async fn run_playback_sender(
     mut mtc_rx: broadcast::Receiver<SmpteTimecode>,
 ) {
     let broadcast_addr: SocketAddr = SocketAddr::from(([255, 255, 255, 255], 6454));
-    let mut last_link_frame_sent: Option<u32> = None;
+    let mut playback_cursor = PlaybackCursor::default();
     let socket = loop {
         match UdpSocket::bind("0.0.0.0:0").await {
             Ok(socket) => {
@@ -728,7 +753,7 @@ pub async fn run_playback_sender(
         }
     };
 
-    let mut link_tick = tokio::time::interval(Duration::from_millis(5));
+    let mut clock_tick = tokio::time::interval(Duration::from_millis(5));
     let mut current_config = config_rx.borrow().clone();
 
     loop {
@@ -753,39 +778,42 @@ pub async fn run_playback_sender(
                 let Some(target_frame) = mtc_target_frame(&active_trigger, mtc_frame).await else {
                     continue;
                 };
+                let Some(target_frame) = playback_cursor.accept(target_frame) else {
+                    continue;
+                };
 
                 send_recorded_frame(
                     &socket,
                     &active_trigger,
                     &current_config,
                     broadcast_addr,
-                    target_frame,
+                    target_frame.frame,
                 )
                 .await;
             }
-            _ = link_tick.tick() => {
-                if current_config.sync_protocol != SyncProtocol::AbletonLink {
-                    continue;
-                }
+            _ = clock_tick.tick() => {
                 if transport.mode() != TransportMode::Playing {
                     continue;
                 }
 
-                let Some(target_frame) = link_target_frame(&active_trigger, &link_state).await else {
+                let target_frame = match current_config.sync_protocol {
+                    SyncProtocol::AbletonLink => link_target_frame(&active_trigger, &link_state).await,
+                    SyncProtocol::FreeRun => free_run_target_frame(&active_trigger).await,
+                    SyncProtocol::MTC => None,
+                };
+                let Some(target_frame) = target_frame else {
                     continue;
                 };
-
-                if last_link_frame_sent == Some(target_frame) {
+                let Some(target_frame) = playback_cursor.accept(target_frame) else {
                     continue;
-                }
-                last_link_frame_sent = Some(target_frame);
+                };
 
                 send_recorded_frame(
                     &socket,
                     &active_trigger,
                     &current_config,
                     broadcast_addr,
-                    target_frame,
+                    target_frame.frame,
                 )
                 .await;
             }
@@ -796,18 +824,21 @@ pub async fn run_playback_sender(
 async fn mtc_target_frame(
     active_trigger: &RwLock<Option<ActiveTrigger>>,
     current_mtc_frame: u32,
-) -> Option<u32> {
+) -> Option<PlaybackFrame> {
     let active = active_trigger.read().await;
     let trigger = active.as_ref()?;
     let first_frame = *trigger.recording.frames.keys().next()?;
     let delta = current_mtc_frame.saturating_sub(trigger.mtc_offset_zero);
-    Some(first_frame.saturating_add(delta))
+    Some(PlaybackFrame {
+        generation: trigger.generation,
+        frame: first_frame.saturating_add(delta),
+    })
 }
 
 async fn link_target_frame(
     active_trigger: &RwLock<Option<ActiveTrigger>>,
     link_state: &LinkRuntimeState,
-) -> Option<u32> {
+) -> Option<PlaybackFrame> {
     let snapshot = link_state.snapshot();
     let active = active_trigger.read().await;
     let trigger = active.as_ref()?;
@@ -815,8 +846,29 @@ async fn link_target_frame(
     let delta_beats = (snapshot.beat - trigger.beat_offset_zero).max(0.0);
     let bpm = snapshot.bpm.max(1.0);
     let elapsed_seconds = delta_beats * 60.0 / bpm;
-    let frame_offset = (elapsed_seconds * ARTNET_FPS).round().max(0.0) as u32;
-    Some(first_frame.saturating_add(frame_offset))
+    let frame_offset = (elapsed_seconds * trigger.recording.native_fps)
+        .round()
+        .max(0.0) as u32;
+    Some(PlaybackFrame {
+        generation: trigger.generation,
+        frame: first_frame.saturating_add(frame_offset),
+    })
+}
+
+async fn free_run_target_frame(
+    active_trigger: &RwLock<Option<ActiveTrigger>>,
+) -> Option<PlaybackFrame> {
+    let active = active_trigger.read().await;
+    let trigger = active.as_ref()?;
+    let first_frame = *trigger.recording.frames.keys().next()?;
+    let elapsed_seconds = trigger.free_run_started_at.elapsed().as_secs_f64();
+    let frame_offset = (elapsed_seconds * trigger.recording.native_fps)
+        .floor()
+        .max(0.0) as u32;
+    Some(PlaybackFrame {
+        generation: trigger.generation,
+        frame: first_frame.saturating_add(frame_offset),
+    })
 }
 
 async fn send_recorded_frame(
@@ -871,6 +923,24 @@ fn playback_target_addr(config: &Config, universe: u16) -> Option<SocketAddr> {
         .get(&universe)
         .and_then(|ip| ip.parse::<IpAddr>().ok())
         .map(|ip| SocketAddr::new(ip, 6454))
+}
+
+impl PlaybackCursor {
+    fn accept(&mut self, target: PlaybackFrame) -> Option<PlaybackFrame> {
+        let accepted = match self.last_sent {
+            Some(last) if last.generation == target.generation && target.frame <= last.frame => {
+                return None;
+            }
+            _ => target,
+        };
+        self.last_sent = Some(accepted);
+        Some(accepted)
+    }
+}
+
+pub(crate) fn next_trigger_generation() -> u64 {
+    static NEXT_TRIGGER_GENERATION: AtomicU64 = AtomicU64::new(1);
+    NEXT_TRIGGER_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
 pub async fn run_test_pattern_generator(test_config: Arc<RwLock<TestConfig>>) {

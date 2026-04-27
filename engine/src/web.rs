@@ -225,10 +225,12 @@ async fn load_file_handler(
     let mtc_offset_zero = state.transport.current_mtc_frame().min(u64::from(u32::MAX)) as u32;
     let beat_offset_zero = state.link_state.snapshot().beat;
     let trigger = ActiveTrigger {
+        generation: crate::playback::next_trigger_generation(),
         recording,
         triggered_note: None,
         mtc_offset_zero,
         beat_offset_zero,
+        free_run_started_at: std::time::Instant::now(),
     };
     let payload = loaded_file_payload(Some(&trigger));
 

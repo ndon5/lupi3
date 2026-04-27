@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::{fs, sync::RwLock};
 
 use crate::playback::is_safe_recording_filename;
@@ -35,10 +35,14 @@ pub struct Config {
     pub input_filters: HashMap<u16, InputFilter>,
     #[serde(default)]
     pub output_unicast: HashMap<u16, String>,
-    #[serde(default, alias = "setlist")]
+    #[serde(default)]
     pub trigger_map: HashMap<u8, String>,
-    #[serde(default, alias = "active_midi_port")]
-    pub midi_input_port: Option<String>,
+    #[serde(
+        default,
+        alias = "active_midi_port",
+        deserialize_with = "deserialize_midi_input_port"
+    )]
+    pub midi_input_port: String,
     #[serde(default)]
     pub midi_channel: Option<u8>,
     #[serde(default)]
@@ -94,6 +98,13 @@ fn default_test_end_channel() -> usize {
 
 fn default_test_frequency_hz() -> f32 {
     1.0
+}
+
+fn deserialize_midi_input_port<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 fn app_root_path() -> PathBuf {

@@ -429,7 +429,10 @@ fn run_mtc_listener(
 }
 
 fn read_midi_input_port(runtime: &Handle, config: &RwLock<Config>) -> Option<String> {
-    runtime.block_on(async { config.read().await.midi_input_port.clone() })
+    runtime.block_on(async {
+        let port = config.read().await.midi_input_port.trim().to_owned();
+        if port.is_empty() { None } else { Some(port) }
+    })
 }
 
 fn wait_for_change_or_timeout(runtime: &Handle, notify: &Notify, duration: Duration) {
@@ -622,13 +625,33 @@ fn handle_midi_message(_timestamp: u64, message: &[u8], state: &mut MidiCallback
         return;
     }
 
+    if status & 0xf0 == 0x80 {
+        let note = message[1] & 0x7f;
+        let channel = (status & 0x0f) + 1;
+        eprintln!("midi note off: note={note} ch={channel}");
+        if let Err(error) = state
+            .trigger_tx
+            .send(TriggerCommand::NoteOff { note, channel })
+        {
+            eprintln!("midi: trigger channel send failed: {error}");
+        }
+        return;
+    }
+
     if status & 0xf0 == 0x90 {
         let note = message[1] & 0x7f;
         let velocity = message[2] & 0x7f;
+        let channel = (status & 0x0f) + 1;
         if velocity == 0 {
+            eprintln!("midi note off: note={note} ch={channel}");
+            if let Err(error) = state
+                .trigger_tx
+                .send(TriggerCommand::NoteOff { note, channel })
+            {
+                eprintln!("midi: trigger channel send failed: {error}");
+            }
             return;
         }
-        let channel = (status & 0x0f) + 1;
         eprintln!("midi note on: note={note} ch={channel} vel={velocity}");
         if let Err(error) = state
             .trigger_tx
@@ -641,7 +664,7 @@ fn handle_midi_message(_timestamp: u64, message: &[u8], state: &mut MidiCallback
 
 pub async fn run_mtc_watchdog(
     transport: Arc<TransportRuntimeState>,
-    active_trigger: Arc<RwLock<Option<ActiveTrigger>>>,
+    _active_trigger: Arc<RwLock<Option<ActiveTrigger>>>,
     disk_tx: mpsc::UnboundedSender<DiskCommand>,
     web_tx: broadcast::Sender<String>,
     config: Arc<RwLock<Config>>,
@@ -654,13 +677,6 @@ pub async fn run_mtc_watchdog(
                 mtc_was_active = true;
                 transport.set_current_mtc_frame(timecode.total_frames);
                 transport.set_current_timecode(timecode);
-
-                if sync_protocol(&config).await == SyncProtocol::MTC
-                    && transport.mode() == TransportMode::Stopped
-                    && active_trigger.read().await.is_some()
-                {
-                    apply_transport_mode(&transport, &disk_tx, &web_tx, TransportMode::Playing);
-                }
             }
             Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
             Ok(Err(broadcast::error::RecvError::Closed)) => break,

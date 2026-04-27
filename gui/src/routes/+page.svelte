@@ -28,16 +28,12 @@
 		packet_count: number;
 	};
 
-	type TriggerMapPayload = {
-		triggers: Record<string, string>;
-	};
-
 	type ConfigPayload = {
 		sync_protocol: SyncProtocol;
 		input_filters: Record<string, { source_ip?: string | null }>;
 		output_unicast: Record<string, string>;
 		trigger_map: Record<string, string>;
-		midi_input_port: string | null;
+		midi_input_port: string;
 		midi_channel: number | null;
 		record_trigger_note: number | null;
 	};
@@ -82,7 +78,6 @@
 	let loadedFile = $state<string | null>(null);
 	let loadedFrameCount = $state(0);
 	let loadedPacketCount = $state(0);
-	let triggerMap = $state<Record<string, string>>({});
 	let triggerNoteInput = $state('');
 	let triggerFileInput = $state('');
 	let config = $state<ConfigPayload>({
@@ -90,7 +85,7 @@
 		input_filters: {},
 		output_unicast: {},
 		trigger_map: {},
-		midi_input_port: null,
+		midi_input_port: '',
 		midi_channel: null,
 		record_trigger_note: null
 	});
@@ -125,60 +120,82 @@
 		void refreshTestMode();
 		void refreshMidiPorts();
 
-		const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-		const socket = new WebSocket(`${protocol}//${window.location.host}/ws`);
+		let socket: WebSocket | null = null;
+		let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+		let closing = false;
 
-		socket.addEventListener('open', () => {
-			status = 'connecting';
-		});
+		function scheduleReconnect() {
+			if (closing || reconnectTimer) return;
+			reconnectTimer = setTimeout(() => {
+				reconnectTimer = null;
+				connectSocket();
+			}, 1000);
+		}
 
-		socket.addEventListener('message', (event) => {
-			const payload = JSON.parse(event.data) as WebPayload;
+		function connectSocket() {
+			const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+			socket = new WebSocket(`${protocol}//${window.location.host}/ws`);
 
-			if (payload.type === 'timecode') {
-				timecode = payload.time;
-				frame = payload.frame;
-				rate = payload.rate;
-				status = 'locked';
-			}
+			socket.addEventListener('open', () => {
+				status = 'connecting';
+			});
 
-			if (payload.type === 'transport') {
-				transport = payload.mode;
-				if (payload.mode !== 'RECORDING') {
+			socket.addEventListener('message', (event) => {
+				const payload = JSON.parse(event.data) as WebPayload;
+
+				if (payload.type === 'timecode') {
+					timecode = payload.time;
+					frame = payload.frame;
+					rate = payload.rate;
+					status = 'locked';
+				}
+
+				if (payload.type === 'transport') {
+					transport = payload.mode;
+					if (payload.mode !== 'RECORDING') {
+						void refreshTakes();
+					}
+				}
+
+				if (payload.type === 'loaded_file') {
+					loadedFile = payload.loaded_file;
+					loadedFrameCount = payload.frame_count;
+					loadedPacketCount = payload.packet_count;
+				}
+
+				if (payload.type === 'link') {
+					linkBpm = payload.bpm;
+					linkBeat = payload.beat;
+					linkPhase = payload.phase;
+					linkFrame = payload.frame;
+					linkPeers = payload.peers;
+					linkPlaying = payload.playing;
+				}
+
+				if (payload.type === 'recording_finished') {
+					lastRecording = payload.filename;
 					void refreshTakes();
 				}
-			}
+			});
 
-			if (payload.type === 'loaded_file') {
-				loadedFile = payload.loaded_file;
-				loadedFrameCount = payload.frame_count;
-				loadedPacketCount = payload.packet_count;
-			}
+			socket.addEventListener('close', () => {
+				status = 'disconnected';
+				scheduleReconnect();
+			});
 
-			if (payload.type === 'link') {
-				linkBpm = payload.bpm;
-				linkBeat = payload.beat;
-				linkPhase = payload.phase;
-				linkFrame = payload.frame;
-				linkPeers = payload.peers;
-				linkPlaying = payload.playing;
-			}
+			socket.addEventListener('error', () => {
+				status = 'disconnected';
+				socket?.close();
+			});
+		}
 
-			if (payload.type === 'recording_finished') {
-				lastRecording = payload.filename;
-				void refreshTakes();
-			}
-		});
+		connectSocket();
 
-		socket.addEventListener('close', () => {
-			status = 'disconnected';
-		});
-
-		socket.addEventListener('error', () => {
-			status = 'disconnected';
-		});
-
-		return () => socket.close();
+		return () => {
+			closing = true;
+			if (reconnectTimer) clearTimeout(reconnectTimer);
+			socket?.close();
+		};
 	});
 
 	async function refreshTransport() {
@@ -213,7 +230,6 @@
 
 		const payload = (await response.json()) as ConfigPayload;
 		config = payload;
-		triggerMap = payload.trigger_map;
 	}
 
 	async function refreshMidiPorts() {
@@ -227,7 +243,7 @@
 		}
 	}
 
-	async function setActiveMidiPort(port: string | null) {
+	async function setActiveMidiPort(port: string) {
 		await saveConfig({
 			...config,
 			sync_protocol: config.sync_protocol,
@@ -298,7 +314,6 @@
 
 		const payload = (await response.json()) as ConfigPayload;
 		config = payload;
-		triggerMap = payload.trigger_map;
 	}
 
 	async function addTriggerMapping() {
@@ -485,7 +500,7 @@
 </script>
 
 <svelte:head>
-	<title>LUPI-1 MTC Monitor</title>
+	<title>LUPI-2 Show Control</title>
 </svelte:head>
 
 <main class="min-h-screen bg-neutral-950 text-neutral-100">
@@ -497,7 +512,7 @@
 				<div class="h-3 w-3 rounded-full bg-cyan-400 shadow-[0_0_18px_rgba(34,211,238,0.9)]"></div>
 				<div>
 					<p class="text-xs font-semibold uppercase tracking-[0.24em] text-neutral-500">LUPI-1</p>
-					<h1 class="text-sm font-semibold text-neutral-200">MTC Sync Monitor</h1>
+					<h1 class="text-sm font-semibold text-neutral-200">Show Control Sampler</h1>
 				</div>
 			</div>
 
@@ -538,9 +553,9 @@
 								{linkBpm.toFixed(1)} BPM / Bar {linkBar} : Beat {linkBeatInBar} / peers {linkPeers}
 								/ {linkPlaying ? 'playing' : 'stopped'}
 							{:else if config.sync_protocol === 'MTC'}
-								Linear MTC hour and frame lookup
+								Relative MTC trigger playback
 							{:else}
-								Free-run routing armed
+								Free-run trigger playback
 							{/if}
 						</p>
 					</div>
@@ -559,29 +574,36 @@
 					<div class="min-w-0">
 						<p class="text-xs uppercase tracking-[0.18em] text-neutral-500">MIDI Input Port</p>
 						<p class="mt-1 truncate font-mono text-sm text-neutral-400">
-							Active: <span class="text-cyan-200">{config.midi_input_port ?? 'none'}</span>
-							<span class="text-neutral-600"> · </span>
+							{#if config.sync_protocol === 'AbletonLink'}
+								<span class="text-cyan-200">Ableton Link clock active</span>
+								<span class="text-neutral-600"> · </span>
+							{:else}
+								Active: <span class="text-cyan-200">{config.midi_input_port || 'none'}</span>
+								<span class="text-neutral-600"> · </span>
+							{/if}
 							Channel:
 							<span class="text-cyan-200">{config.midi_channel ?? 'omni'}</span>
 						</p>
 					</div>
 					<div class="flex flex-wrap items-center gap-2">
-						<select
-							class="h-11 min-w-[16rem] border border-neutral-700 bg-black px-3 font-mono text-sm text-neutral-100 outline-none transition-colors focus:border-cyan-400"
-							value={config.midi_input_port ?? ''}
-							onchange={(event) => {
-								const value = (event.currentTarget as HTMLSelectElement).value;
-								void setActiveMidiPort(value === '' ? null : value);
-							}}
-						>
-							<option value="">— none —</option>
-							{#if config.midi_input_port && !midiPorts.includes(config.midi_input_port)}
-								<option value={config.midi_input_port}>{config.midi_input_port} (offline)</option>
-							{/if}
-							{#each midiPorts as port}
-								<option value={port}>{port}</option>
-							{/each}
-						</select>
+						{#if config.sync_protocol !== 'AbletonLink'}
+							<select
+								class="h-11 min-w-[16rem] border border-neutral-700 bg-black px-3 font-mono text-sm text-neutral-100 outline-none transition-colors focus:border-cyan-400"
+								value={config.midi_input_port}
+								onchange={(event) => {
+									const value = (event.currentTarget as HTMLSelectElement).value;
+									void setActiveMidiPort(value);
+								}}
+							>
+								<option value="">— none —</option>
+								{#if config.midi_input_port && !midiPorts.includes(config.midi_input_port)}
+									<option value={config.midi_input_port}>{config.midi_input_port} (offline)</option>
+								{/if}
+								{#each midiPorts as port}
+									<option value={port}>{port}</option>
+								{/each}
+							</select>
+						{/if}
 						<select
 							class="h-11 border border-neutral-700 bg-black px-3 font-mono text-sm text-neutral-100 outline-none transition-colors focus:border-cyan-400"
 							value={config.midi_channel === null ? '' : String(config.midi_channel)}
@@ -595,13 +617,15 @@
 								<option value={String(ch)}>Ch {ch}</option>
 							{/each}
 						</select>
-						<button
-							class="h-11 border border-neutral-700 px-3 font-mono text-xs font-semibold uppercase tracking-[0.16em] text-neutral-300 transition-colors hover:border-cyan-400 hover:text-cyan-200 disabled:opacity-50"
-							disabled={midiPortsLoading}
-							onclick={() => refreshMidiPorts()}
-						>
-							{midiPortsLoading ? '…' : 'Refresh Ports'}
-						</button>
+						{#if config.sync_protocol !== 'AbletonLink'}
+							<button
+								class="h-11 border border-neutral-700 px-3 font-mono text-xs font-semibold uppercase tracking-[0.16em] text-neutral-300 transition-colors hover:border-cyan-400 hover:text-cyan-200 disabled:opacity-50"
+								disabled={midiPortsLoading}
+								onclick={() => refreshMidiPorts()}
+							>
+								{midiPortsLoading ? '…' : 'Refresh Ports'}
+							</button>
+						{/if}
 					</div>
 				</div>
 
