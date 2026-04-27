@@ -1,0 +1,18 @@
+[Unit]
+Description=LUMO Art-Net MTC Engine
+After=network.target sound.target
+Wants=network.target sound.target
+
+[Service]
+Type=simple
+User=lupi99
+Group=lupi99
+WorkingDirectory=/home/lupi99
+ExecStart=/home/lupi99/engine
+Restart=always
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target
