@@ -120,6 +120,173 @@ Runtime files live beside the backend executable:
 - `records/`
 - `static/`
 
+## Raspberry Pi Operations
+
+The included systemd unit is `lumo-engine.service`. It runs `/home/lupi99/engine` as user `lupi99` with `/home/lupi99` as the working directory.
+
+Deploy from the development laptop:
+
+```sh
+make deploy
+```
+
+Install or refresh the systemd service on the Pi:
+
+```sh
+scp deploy/lumo-engine.service lupi99@LUMO-99.local:/tmp/lumo-engine.service
+ssh lupi99@LUMO-99.local
+sudo cp /tmp/lumo-engine.service /etc/systemd/system/lumo-engine.service
+sudo systemctl daemon-reload
+sudo systemctl enable lumo-engine.service
+sudo systemctl restart lumo-engine.service
+```
+
+Restart, stop, start, and inspect the engine:
+
+```sh
+sudo systemctl restart lumo-engine.service
+sudo systemctl stop lumo-engine.service
+sudo systemctl start lumo-engine.service
+systemctl status lumo-engine.service --no-pager
+```
+
+Follow live logs:
+
+```sh
+journalctl -u lumo-engine.service -f
+```
+
+Show recent boot logs:
+
+```sh
+journalctl -u lumo-engine.service -b --no-pager
+```
+
+Show the last 200 engine log lines:
+
+```sh
+journalctl -u lumo-engine.service -n 200 --no-pager
+```
+
+Basic runtime checks:
+
+```sh
+curl http://localhost:8080/health
+ss -lunp | grep 6454
+ss -ltnp | grep 8080
+```
+
+Watch Art-Net traffic on Ethernet:
+
+```sh
+sudo tcpdump -ni eth0 udp port 6454
+```
+
+List MIDI devices visible to ALSA:
+
+```sh
+aconnect -l
+```
+
+### Ethernet IP Address
+
+Raspberry Pi OS Bookworm normally uses NetworkManager. Check the active connection names first:
+
+```sh
+nmcli device status
+nmcli connection show
+```
+
+Set a static Ethernet IP. Replace the address, gateway, DNS, and connection name for the rig:
+
+```sh
+sudo nmcli connection modify "Wired connection 1" \
+  ipv4.method manual \
+  ipv4.addresses 192.168.1.99/24 \
+  ipv4.gateway 192.168.1.1 \
+  ipv4.dns "1.1.1.1 8.8.8.8"
+sudo nmcli connection down "Wired connection 1"
+sudo nmcli connection up "Wired connection 1"
+```
+
+For a lighting-only private Art-Net network with no gateway:
+
+```sh
+sudo nmcli connection modify "Wired connection 1" \
+  ipv4.method manual \
+  ipv4.addresses 2.0.0.99/8 \
+  ipv4.gateway "" \
+  ipv4.dns ""
+sudo nmcli connection up "Wired connection 1"
+```
+
+Return Ethernet to DHCP:
+
+```sh
+sudo nmcli connection modify "Wired connection 1" ipv4.method auto ipv4.addresses "" ipv4.gateway "" ipv4.dns ""
+sudo nmcli connection up "Wired connection 1"
+```
+
+Temporary IP for the current boot only:
+
+```sh
+sudo ip addr flush dev eth0
+sudo ip addr add 2.0.0.99/8 dev eth0
+sudo ip link set eth0 up
+ip addr show eth0
+```
+
+Do IP changes from a local keyboard/display or a second network path when possible. Changing the active SSH interface can drop the session.
+
+### Wi-Fi On/Off
+
+Show Wi-Fi status:
+
+```sh
+nmcli radio wifi
+nmcli device status
+```
+
+Turn Wi-Fi off:
+
+```sh
+sudo nmcli radio wifi off
+```
+
+Turn Wi-Fi on:
+
+```sh
+sudo nmcli radio wifi on
+```
+
+Hard block or unblock Wi-Fi through rfkill:
+
+```sh
+sudo rfkill block wifi
+sudo rfkill unblock wifi
+rfkill list
+```
+
+Connect to a Wi-Fi network:
+
+```sh
+sudo nmcli device wifi list
+sudo nmcli device wifi connect "SSID_NAME" password "WIFI_PASSWORD"
+```
+
+Disconnect Wi-Fi:
+
+```sh
+sudo nmcli device disconnect wlan0
+```
+
+Check assigned addresses:
+
+```sh
+ip -br addr
+ip route
+```
+
 ## Pre-Push Checks
 
 Run these before pushing a feature branch:
