@@ -1,0 +1,15 @@
+# macOS
+.DS_Store
+
+# Python bytecode
+__pycache__/
+*.pyc
+*.pyo
+
+# Rust
+engine/target/
+
+# Node / SvelteKit
+gui/node_modules/
+gui/build/
+gui/.svelte-kit/
