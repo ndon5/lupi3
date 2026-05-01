@@ -113,6 +113,7 @@ Copy that binary, `engine/static/`, and runtime config/recording folders to the 
 - Backend HTTP config endpoints and WebSocket are served by Axum.
 - MIDI input is selected in the web UI and connected through ALSA/midir.
 - Bome Network/RTP-MIDI must be configured on the host system before LUPI can see those MIDI ports.
+- Wio Terminal display/control planning is documented in [`docs/wio-terminal-integration.md`](docs/wio-terminal-integration.md).
 
 Runtime files live beside the backend executable:
 
@@ -130,16 +131,76 @@ Deploy from the development laptop:
 make deploy
 ```
 
+By default this deploys to `lupi99@192.168.5.25`. Override the target without editing the Makefile:
+
+```sh
+make deploy PI_HOST=LUMO-99.local
+make deploy PI_USER=lupi99 PI_HOST=192.168.5.25
+```
+
 Install or refresh the systemd service on the Pi:
 
 ```sh
-scp deploy/lumo-engine.service lupi99@LUMO-99.local:/tmp/lumo-engine.service
-ssh lupi99@LUMO-99.local
+scp deploy/lumo-engine.service lupi99@192.168.5.25:/tmp/lumo-engine.service
+ssh lupi99@192.168.5.25
 sudo cp /tmp/lumo-engine.service /etc/systemd/system/lumo-engine.service
 sudo systemctl daemon-reload
 sudo systemctl enable lumo-engine.service
 sudo systemctl restart lumo-engine.service
 ```
+
+Install or refresh Bome Network startup:
+
+```sh
+scp deploy/bomenet.service lupi99@192.168.5.25:/tmp/bomenet.service
+ssh lupi99@192.168.5.25
+sudo cp /tmp/bomenet.service /etc/systemd/system/bomenet.service
+sudo systemctl daemon-reload
+sudo systemctl enable bomenet.service
+sudo systemctl restart bomenet.service
+systemctl status bomenet.service --no-pager
+```
+
+Set up SSH key access from the development Mac:
+
+```sh
+ssh-keygen -t ed25519 -f ~/.ssh/lupi99_pi_ed25519 -C "lupi99@192.168.5.25"
+cat ~/.ssh/lupi99_pi_ed25519.pub | ssh lupi99@192.168.5.25 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys'
+ssh -i ~/.ssh/lupi99_pi_ed25519 lupi99@192.168.5.25 'hostname && whoami'
+```
+
+The public key belongs on the Pi at:
+
+```sh
+/home/lupi99/.ssh/authorized_keys
+```
+
+If an existing key should be used instead, pipe that `.pub` file into the same command, for example `~/.ssh/id_ed25519.pub`.
+
+If the key has a passphrase and Codex needs to SSH non-interactively, load it into the macOS ssh-agent from a Mac terminal:
+
+```sh
+ssh-add --apple-use-keychain ~/.ssh/lupi99_pi_ed25519
+ssh -i ~/.ssh/lupi99_pi_ed25519 lupi99@192.168.5.25 'hostname && whoami'
+```
+
+Set up external USB storage for Art-Net takes:
+
+```sh
+scp deploy/setup-records-usb.sh lupi99@192.168.5.25:/tmp/setup-records-usb.sh
+ssh lupi99@192.168.5.25
+chmod +x /tmp/setup-records-usb.sh
+lsblk -o NAME,SIZE,FSTYPE,LABEL,UUID,MOUNTPOINTS,MODEL
+sudo /tmp/setup-records-usb.sh /dev/sda1
+```
+
+If the USB partition is not already ext4 and is safe to erase:
+
+```sh
+sudo FORMAT=1 /tmp/setup-records-usb.sh /dev/sda1
+```
+
+Do not point the script at the Pi boot microSD. Use the USB storage partition. The script mounts the drive at `/home/lupi99/records` and adds a systemd drop-in so `lumo-engine.service` requires that records mount before starting.
 
 Restart, stop, start, and inspect the engine:
 

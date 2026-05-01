@@ -1,0 +1,19 @@
+[Unit]
+Description=Bome Network
+After=network-online.target sound.target
+Wants=network-online.target sound.target
+
+[Service]
+Type=simple
+User=lupi99
+Group=lupi99
+SupplementaryGroups=audio
+WorkingDirectory=/home/lupi99
+ExecStart=/usr/local/bin/bomenet
+Restart=always
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -2,6 +2,7 @@ mod config;
 mod midi;
 mod playback;
 mod web;
+mod wio;
 
 use std::{error::Error, net::SocketAddr, sync::Arc};
 
@@ -21,6 +22,7 @@ use playback::{
     run_disk_writer, run_playback_sender, run_test_pattern_generator, run_trigger_handler,
 };
 use web::{AppState, build_router, run_telemetry_broadcaster, shutdown_signal};
+use wio::run_wio_status_bridge;
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -118,6 +120,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let _test_pattern_task = tokio::spawn(run_test_pattern_generator(test_config.clone()));
     let _telemetry_task =
         tokio::spawn(run_telemetry_broadcaster(telemetry.clone(), web_tx.clone()));
+    let _wio_task = tokio::spawn(run_wio_status_bridge(web_tx.subscribe(), config.clone()));
 
     display_tx.send(DisplayState::Booting).await?;
 

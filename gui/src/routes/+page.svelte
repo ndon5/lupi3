@@ -635,7 +635,7 @@
 </script>
 
 <svelte:head>
-	<title>LUPI-2 Show Control</title>
+	<title>LUPI-3 Show Control</title>
 </svelte:head>
 
 <main class="min-h-screen bg-neutral-950 text-neutral-100">
@@ -646,7 +646,7 @@
 			<div class="flex items-center gap-3">
 				<div class="h-3 w-3 rounded-full bg-cyan-400 shadow-[0_0_18px_rgba(34,211,238,0.9)]"></div>
 				<div>
-					<p class="text-xs font-semibold uppercase tracking-[0.24em] text-neutral-500">LUPI-1</p>
+					<p class="text-xs font-semibold uppercase tracking-[0.24em] text-neutral-500">LUPI-3</p>
 					<h1 class="text-sm font-semibold text-neutral-200">Show Control Sampler</h1>
 				</div>
 			</div>
@@ -893,9 +893,9 @@
 
 						<div class="mt-4 grid grid-cols-5 gap-2">
 							{#each monitorPixels as pixel, index}
-								<div class="border border-neutral-800 bg-black p-1">
+								<div class="border border-neutral-800 bg-black p-1.5">
 									<div
-										class="h-10 border border-neutral-700"
+										class="aspect-square w-full rounded-md border border-neutral-700 shadow-inner shadow-black"
 										style={`background: rgb(${pixel[0]}, ${pixel[1]}, ${pixel[2]})`}
 									></div>
 									<div class="mt-1 text-center font-mono text-[0.62rem] text-neutral-500">
